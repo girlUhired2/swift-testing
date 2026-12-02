@@ -44,6 +44,16 @@ public struct Backtrace: Sendable {
     self.addresses = addresses.map { Address(UInt(bitPattern: $0)) }
   }
 
+#if os(Android) && !SWT_NO_DYNAMIC_LINKING
+  /// The `backtrace()` function.
+  ///
+  /// This function was added to Android with API level 33, which is higher than
+  /// our minimum deployment target, so we look it up dynamically at runtime.
+  private static let _backtrace = symbol(named: "backtrace").map {
+    castCFunction(at: $0, to: (@convention(c) (UnsafeMutablePointer<UnsafeMutableRawPointer?>, CInt) -> CInt).self)
+  }
+#endif
+
   /// Get the current backtrace.
   ///
   /// - Parameters:
@@ -59,17 +69,18 @@ public struct Backtrace: Sendable {
   /// The number of symbols captured in this backtrace is an implementation
   /// detail.
   public static func current(maximumAddressCount addressCount: Int = 128) -> Self {
-#if !hasFeature(Embedded)
     // NOTE: the exact argument/return types for backtrace() vary across
     // platforms, hence the use of .init() when calling it below.
     withUnsafeTemporaryAllocation(of: UnsafeMutableRawPointer?.self, capacity: addressCount) { addresses in
       var initializedCount = 0
-#if os(anyAppleOS)
+#if SWT_TARGET_OS_APPLE
       initializedCount = backtrace_async(addresses.baseAddress!, addresses.count, nil)
 #elseif os(Android)
-      if #available(Android 33, *) {
-        initializedCount = .init(clamping: backtrace(addresses.baseAddress!, .init(clamping: addresses.count)))
+#if !SWT_NO_DYNAMIC_LINKING
+      if let _backtrace {
+        initializedCount = .init(clamping: _backtrace(addresses.baseAddress!, .init(clamping: addresses.count)))
       }
+#endif
 #elseif os(Linux) || os(FreeBSD) || os(OpenBSD)
       initializedCount = .init(clamping: backtrace(addresses.baseAddress!, .init(clamping: addresses.count)))
 #elseif os(Windows)
@@ -94,9 +105,6 @@ public struct Backtrace: Sendable {
       }
 #endif
     }
-#else
-    Self(addresses: EmptyCollection<Address>())
-#endif
   }
 }
 
@@ -104,7 +112,6 @@ public struct Backtrace: Sendable {
 
 extension Backtrace: Equatable, Hashable {}
 
-#if !SWT_NO_CODABLE
 // MARK: - Codable
 
 // Explicitly implement Codable support by encoding and decoding the addresses
@@ -112,20 +119,19 @@ extension Backtrace: Equatable, Hashable {}
 // encoded form of a backtrace.
 
 extension Backtrace: Codable {
-  public init(from decoder: any Decoder) throws(any Error) {
+  public init(from decoder: any Decoder) throws {
     try self.init(addresses: [Address](from: decoder))
   }
 
-  public func encode(to encoder: any Encoder) throws(any Error) {
+  public func encode(to encoder: any Encoder) throws {
     try addresses.encode(to: encoder)
   }
 }
-#endif
 
 // MARK: - Backtraces for thrown errors
 
-#if !hasFeature(Embedded)
 extension Backtrace {
+#if !hasFeature(Embedded)
   // MARK: - Error cache keys
 
   /// A type used as a cache key that uniquely identifies error existential
@@ -328,8 +334,9 @@ extension Backtrace {
     }
     forward(errorType)
   }
+#endif
 
-#if os(anyAppleOS) && !SWT_NO_DYNAMIC_LINKING
+#if !hasFeature(Embedded) && SWT_TARGET_OS_APPLE && !SWT_NO_DYNAMIC_LINKING
   /// A function provided by Core Foundation that copies the captured backtrace
   /// from storage inside `CFError` or `NSError`.
   ///
@@ -361,7 +368,7 @@ extension Backtrace {
   /// - Note: The underlying Foundation function is called (if present) the
   ///   first time the value of this property is read.
   static let isFoundationCaptureEnabled = {
-#if _runtime(_ObjC) && !SWT_NO_DYNAMIC_LINKING
+#if !hasFeature(Embedded) && _runtime(_ObjC) && !SWT_NO_DYNAMIC_LINKING
     // Check the environment variable; if it isn't set, enable if and only if
     // the Core Foundation getter function is implemented.
     let foundationBacktracesEnabled = Environment.flag(named: "SWT_FOUNDATION_ERROR_BACKTRACING_ENABLED")
@@ -377,6 +384,7 @@ extension Backtrace {
     return false
   }()
 
+#if !hasFeature(Embedded)
   /// The implementation of ``Backtrace/startCachingForThrownErrors()``, run
   /// only once.
   ///
@@ -402,6 +410,7 @@ extension Backtrace {
       }
     }
   }()
+#endif
 
   /// Configure the Swift runtime to allow capturing backtraces when errors are
   /// thrown.
@@ -410,7 +419,9 @@ extension Backtrace {
   /// developer-supplied code to ensure that thrown errors' backtraces are
   /// always captured.
   static func startCachingForThrownErrors() {
+#if !hasFeature(Embedded)
     __SWIFT_TESTING_IS_CAPTURING_A_BACKTRACE_FOR_A_THROWN_ERROR__
+#endif
   }
 
   /// Flush stale entries from the error-mapping cache.
@@ -418,9 +429,11 @@ extension Backtrace {
   /// Call this function periodically to ensure that errors do not continue to
   /// take up space in the cache after they have been deinitialized.
   static func flushThrownErrorCache() {
+#if !hasFeature(Embedded)
     _errorMappingCache.withLock { cache in
       cache = cache.filter { $0.value.errorObject != nil }
     }
+#endif
   }
 
   /// Initialize an instance of this type with the previously-cached backtrace
@@ -440,10 +453,11 @@ extension Backtrace {
   ///   initializer cannot be made an instance method or property of `Error`
   ///   because doing so will cause Swift-native errors to be unboxed into
   ///   existential containers with different addresses.
+#if !hasFeature(Embedded)
   @inline(never)
   init?(forFirstThrowOf error: any Error, checkFoundation: Bool = true) {
     if checkFoundation && Self.isFoundationCaptureEnabled {
-#if !hasFeature(Embedded) && os(anyAppleOS) && !SWT_NO_DYNAMIC_LINKING
+#if !hasFeature(Embedded) && SWT_TARGET_OS_APPLE && !SWT_NO_DYNAMIC_LINKING
       if let addresses = Self._CFErrorCopyCallStackReturnAddresses?(error)?.takeRetainedValue() as? [Address] {
         self.init(addresses: addresses)
         return
@@ -467,11 +481,9 @@ extension Backtrace {
       return nil
     }
   }
-}
 #else
-extension Backtrace {
-  init?(forFirstThrowOf error: any Error, checkFoundation: Bool = true) {
+  init?(forFirstThrowOf error: some Error, checkFoundation: Bool = true) {
     return nil
   }
-}
 #endif
+}
